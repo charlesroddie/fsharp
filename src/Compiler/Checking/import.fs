@@ -215,13 +215,12 @@ module Nullness =
     let isByte (g:TcGlobals) (ilgType:ILType) =
         g.ilg.typ_Byte.BasicQualifiedName = ilgType.BasicQualifiedName
 
-    let tryParseAttributeDataToNullableByteFlags (g:TcGlobals) attrData =
-        match attrData with
-        | None -> ValueNone
-        | Some ([ILAttribElem.Byte 0uy],_) -> ValueSome arrayWithByte0
-        | Some ([ILAttribElem.Byte 1uy],_) -> ValueSome arrayWithByte1
-        | Some ([ILAttribElem.Byte 2uy],_) -> ValueSome arrayWithByte2
-        | Some ([ILAttribElem.Array(byteType,listOfBytes)],_) when isByte g byteType ->
+    let decodeNullableByteFlags (g: TcGlobals, attr: ILAttribute) =
+        match decodeILAttribData attr with
+        | [ILAttribElem.Byte 0uy],_ -> ValueSome arrayWithByte0
+        | [ILAttribElem.Byte 1uy],_ -> ValueSome arrayWithByte1
+        | [ILAttribElem.Byte 2uy],_ -> ValueSome arrayWithByte2
+        | [ILAttribElem.Array(byteType,listOfBytes)],_ when isByte g byteType ->
             listOfBytes
             |> Array.ofList
             |> Array.choose(function | ILAttribElem.Byte b -> Some b | _ -> None)
@@ -229,17 +228,43 @@ module Nullness =
 
         | _ -> ValueNone
 
+    // Reads the standard encodings in place: decodeILAttribData allocates several objects per byte.
+    let readNullableByteFlags (g: TcGlobals, attr: ILAttribute) =
+        match attr with
+        | ILAttribute.Encoded(method, bytes, _) when bytes.Length >= 5 && bytes[0] = 1uy && bytes[1] = 0uy ->
+            match method.FormalArgTypes with
+            | [ ILType.Value tspec ] when tspec.Name = "System.Byte" ->
+                match bytes[2] with
+                | 0uy -> ValueSome arrayWithByte0
+                | 1uy -> ValueSome arrayWithByte1
+                | 2uy -> ValueSome arrayWithByte2
+                | _ -> ValueNone
+            | [ ILType.Array(shape, ILType.Value tspec) ] when
+                shape = ILArrayShape.SingleDimensional && tspec.Name = "System.Byte" && bytes.Length >= 8
+                ->
+                let count = System.BitConverter.ToInt32(bytes, 2)
+                if count >= 0 && count <= bytes.Length - 8 then ValueSome(Array.sub bytes 6 count) else decodeNullableByteFlags (g, attr)
+            | _ -> decodeNullableByteFlags (g, attr)
+        | _ -> decodeNullableByteFlags (g, attr)
+
+    let tryFindNullableByteFlags (g: TcGlobals, flag: WellKnownILAttributes, attrs: ILAttributes) =
+        let attrs = attrs.AsArray()
+        let mutable i = 0
+
+        while i < attrs.Length && classifyILAttrib attrs[i] &&& flag = WellKnownILAttributes.None do
+            i <- i + 1
+
+        if i < attrs.Length then readNullableByteFlags (g, attrs[i]) else ValueNone
+
     [<Struct;NoEquality;NoComparison>]
     type AttributesFromIL = AttributesFromIL of metadataIndex:int * attrs:ILAttributesStored
         with
             member this.Read() = match this with | AttributesFromIL(_, attrs) -> attrs.CustomAttrs
             member this.GetNullable(g:TcGlobals) =
-                tryFindILAttribByFlag WellKnownILAttributes.NullableAttribute (this.Read())
-                |> tryParseAttributeDataToNullableByteFlags g
+                tryFindNullableByteFlags (g, WellKnownILAttributes.NullableAttribute, this.Read())
 
             member this.GetNullableContext(g:TcGlobals) =
-                tryFindILAttribByFlag WellKnownILAttributes.NullableContextAttribute (this.Read())
-                |> tryParseAttributeDataToNullableByteFlags g
+                tryFindNullableByteFlags (g, WellKnownILAttributes.NullableContextAttribute, this.Read())
 
     [<Struct;NoEquality;NoComparison>]
     type NullableContextSource =
