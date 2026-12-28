@@ -212,15 +212,15 @@ module Nullness =
             dprintfn "%i was passed to Nullness mapping, this is not a valid value" byteValue
             knownAmbivalent
 
-    let isByte (g:TcGlobals) (ilgType:ILType) =
-        g.ilg.typ_Byte.BasicQualifiedName = ilgType.BasicQualifiedName
+    let isByte (ilgType:ILType) = ilgType.BasicQualifiedName = "System.Byte"
 
-    let decodeNullableByteFlags (g: TcGlobals, attr: ILAttribute) =
-        match decodeILAttribData attr with
-        | [ILAttribElem.Byte 0uy],_ -> ValueSome arrayWithByte0
-        | [ILAttribElem.Byte 1uy],_ -> ValueSome arrayWithByte1
-        | [ILAttribElem.Byte 2uy],_ -> ValueSome arrayWithByte2
-        | [ILAttribElem.Array(byteType,listOfBytes)],_ when isByte g byteType ->
+    let tryParseAttributeDataToNullableByteFlags attrData =
+        match attrData with
+        | None -> ValueNone
+        | Some ([ILAttribElem.Byte 0uy],_) -> ValueSome arrayWithByte0
+        | Some ([ILAttribElem.Byte 1uy],_) -> ValueSome arrayWithByte1
+        | Some ([ILAttribElem.Byte 2uy],_) -> ValueSome arrayWithByte2
+        | Some ([ILAttribElem.Array(byteType,listOfBytes)],_) when isByte byteType ->
             listOfBytes
             |> Array.ofList
             |> Array.choose(function | ILAttribElem.Byte b -> Some b | _ -> None)
@@ -228,43 +228,21 @@ module Nullness =
 
         | _ -> ValueNone
 
-    // Reads the standard encodings in place: decodeILAttribData allocates several objects per byte.
-    let readNullableByteFlags (g: TcGlobals, attr: ILAttribute) =
-        match attr with
-        | ILAttribute.Encoded(method, bytes, _) when bytes.Length >= 5 && bytes[0] = 1uy && bytes[1] = 0uy ->
-            match method.FormalArgTypes with
-            | [ ILType.Value tspec ] when tspec.Name = "System.Byte" ->
-                match bytes[2] with
-                | 0uy -> ValueSome arrayWithByte0
-                | 1uy -> ValueSome arrayWithByte1
-                | 2uy -> ValueSome arrayWithByte2
-                | _ -> ValueNone
-            | [ ILType.Array(shape, ILType.Value tspec) ] when
-                shape = ILArrayShape.SingleDimensional && tspec.Name = "System.Byte" && bytes.Length >= 8
-                ->
-                let count = System.BitConverter.ToInt32(bytes, 2)
-                if count >= 0 && count <= bytes.Length - 8 then ValueSome(Array.sub bytes 6 count) else decodeNullableByteFlags (g, attr)
-            | _ -> decodeNullableByteFlags (g, attr)
-        | _ -> decodeNullableByteFlags (g, attr)
+    // Function values rather than functions, so that passing them does not allocate.
+    let computeNullableFlags =
+        tryFindILAttribByFlag WellKnownILAttributes.NullableAttribute >> tryParseAttributeDataToNullableByteFlags
 
-    let tryFindNullableByteFlags (g: TcGlobals, flag: WellKnownILAttributes, attrs: ILAttributes) =
-        let attrs = attrs.AsArray()
-        let mutable i = 0
-
-        while i < attrs.Length && classifyILAttrib attrs[i] &&& flag = WellKnownILAttributes.None do
-            i <- i + 1
-
-        if i < attrs.Length then readNullableByteFlags (g, attrs[i]) else ValueNone
+    let computeNullableContextFlags =
+        tryFindILAttribByFlag WellKnownILAttributes.NullableContextAttribute >> tryParseAttributeDataToNullableByteFlags
 
     [<Struct;NoEquality;NoComparison>]
     type AttributesFromIL = AttributesFromIL of metadataIndex:int * attrs:ILAttributesStored
         with
-            member this.Read() = match this with | AttributesFromIL(_, attrs) -> attrs.CustomAttrs
-            member this.GetNullable(g:TcGlobals) =
-                tryFindNullableByteFlags (g, WellKnownILAttributes.NullableAttribute, this.Read())
+            member this.GetNullable() =
+                match this with AttributesFromIL(_, attrs) -> attrs.GetOrComputeNullableFlags computeNullableFlags
 
-            member this.GetNullableContext(g:TcGlobals) =
-                tryFindNullableByteFlags (g, WellKnownILAttributes.NullableContextAttribute, this.Read())
+            member this.GetNullableContext() =
+                match this with AttributesFromIL(_, attrs) -> attrs.GetOrComputeNullableContextFlags computeNullableContextFlags
 
     [<Struct;NoEquality;NoComparison>]
     type NullableContextSource =
@@ -277,17 +255,17 @@ module Nullness =
           Fallback : NullableContextSource}
           with
             // Not ValueOption.orElseWith: it is not inline, so each call allocated a closure per member.
-            member this.GetFlags(g:TcGlobals) =
-                match this.DirectAttributes.GetNullable(g) with
+            member this.GetFlags() =
+                match this.DirectAttributes.GetNullable() with
                 | ValueSome flags -> flags
                 | ValueNone ->
                     let fromContext =
                         match this.Fallback with
-                        | FromClass attrs -> attrs.GetNullableContext(g)
+                        | FromClass attrs -> attrs.GetNullableContext()
                         | FromMethodAndClass(methodCtx,classCtx) ->
-                            match methodCtx.GetNullableContext(g) with
+                            match methodCtx.GetNullableContext() with
                             | ValueSome flags -> ValueSome flags
-                            | ValueNone -> classCtx.GetNullableContext(g)
+                            | ValueNone -> classCtx.GetNullableContext()
 
                     match fromContext with
                     | ValueSome flags -> flags
@@ -691,7 +669,7 @@ let ImportILGenericParameters amap m scoref tinst (nullableFallback:Nullness.Nul
                         {   Nullness.DirectAttributes = Nullness.AttributesFromIL(gp.MetadataIndex,gp.CustomAttrsStored)
                             Nullness.Fallback = nullableFallback }
 
-                    match nullness.GetFlags(amap.g) with
+                    match nullness.GetFlags() with
                     |  [|1uy|] -> TyparConstraint.NotSupportsNull(m)
                     // In F#, 'SupportsNull' has the meaning of "must support null as a value". In C#, Nullable(2) is an allowance, not a requirement.
                     //|  [|2uy|] -> TyparConstraint.SupportsNull(m)
@@ -925,7 +903,7 @@ let RescopeAndImportILTypeSkipNullness scoref amap m importInst ilTy =
 let RescopeAndImportILType scoref (amap:ImportMap) m importInst (nullnessSource:Nullness.NullableAttributesSource) ilTy =
     let g = amap.g
     if g.langFeatureNullness && g.checkNullness then
-        let flags = nullnessSource.GetFlags(g)
+        let flags = nullnessSource.GetFlags()
         let flags = {Nullness.NullableFlags.Data = flags; Nullness.NullableFlags.Idx = 0}
         let struct(ty,_) = ilTy |> rescopeILType scoref |>  ImportILTypeWithNullness amap m importInst flags
         ty

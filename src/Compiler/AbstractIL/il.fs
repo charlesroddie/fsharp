@@ -1319,6 +1319,9 @@ type ILAttributesStored private (metadataIndex: int32, reader: int32 -> ILAttrib
     /// Stands in for the reader when the attributes are already in hand, so the field can stay non-null.
     static let noReader: int32 -> ILAttribute[] = fun _ -> [||]
 
+    /// Marks nullness flags that were looked for and not found; compared by reference.
+    static let noFlags = Array.zeroCreate<byte> 1
+
     // Holds the array rather than an ILAttributesStoredRepr. The reader function is shared per metadata
     // reader per attribute table, so it is held directly; wrapping it cost one object per owner, and most
     // owners are never forced, so most of those existed only to say "not read yet". ILAttributes is a
@@ -1328,6 +1331,18 @@ type ILAttributesStored private (metadataIndex: int32, reader: int32 -> ILAttrib
 
     [<VolatileField>]
     let mutable wellKnownFlags = WellKnownILAttributes.NotComputed
+
+    [<VolatileField>]
+    let mutable nullableFlags: byte[] | null = null
+
+    [<VolatileField>]
+    let mutable nullableContextFlags: byte[] | null = null
+
+    static let ofCached (flags: byte[]) =
+        if obj.ReferenceEquals(flags, noFlags) then
+            ValueNone
+        else
+            ValueSome flags
 
     member _.MetadataIndex = metadataIndex
 
@@ -1352,6 +1367,22 @@ type ILAttributesStored private (metadataIndex: int32, reader: int32 -> ILAttrib
             let computed = compute a
             wellKnownFlags <- computed
             computed
+
+    member internal x.GetOrComputeNullableFlags(compute: ILAttributes -> byte[] voption) : byte[] voption =
+        match nullableFlags with
+        | null ->
+            let computed = compute x.CustomAttrs
+            nullableFlags <- ValueOption.defaultValue noFlags computed
+            computed
+        | flags -> ofCached flags
+
+    member internal x.GetOrComputeNullableContextFlags(compute: ILAttributes -> byte[] voption) : byte[] voption =
+        match nullableContextFlags with
+        | null ->
+            let computed = compute x.CustomAttrs
+            nullableContextFlags <- ValueOption.defaultValue noFlags computed
+            computed
+        | flags -> ofCached flags
 
     static member CreateReader(idx: int32, f: int32 -> ILAttribute[]) = ILAttributesStored(idx, f, null)
 
