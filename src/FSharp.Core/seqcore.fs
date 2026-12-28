@@ -677,8 +677,15 @@ type ArrayCollector<'T> =
         if this.Count > 2 then
             this.ResizeArray.AddRange(values)
         else
-            // cook a faster iterator for lists and arrays
             match values with
+            | :? ICollection<'T> as collection when this.Count + collection.Count > 2 ->
+                let ra = ResizeArray<'T>(this.Count + collection.Count)
+                if this.Count > 0 then ra.Add(this.First)
+                if this.Count > 1 then ra.Add(this.Second)
+                ra.AddRange(collection)
+                this.Count <- 3
+                this.ResizeArray <- ra
+            // cook a faster iterator for lists and arrays
             | :? ('T array) as valuesAsArray ->
                 for v in valuesAsArray do
                    this.Add v
