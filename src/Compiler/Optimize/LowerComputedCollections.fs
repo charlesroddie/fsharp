@@ -2,10 +2,12 @@
 
 module internal FSharp.Compiler.LowerComputedCollectionExpressions
 
+open Internal.Utilities.Collections
 open FSharp.Compiler.AbstractIL.IL
 open FSharp.Compiler.AccessibilityLogic
 open FSharp.Compiler.DiagnosticsLogger
 open FSharp.Compiler.Features
+open FSharp.Compiler.Import
 open FSharp.Compiler.InfoReader
 open FSharp.Compiler.LowerSequenceExpressions
 open FSharp.Compiler.MethodCalls
@@ -60,17 +62,25 @@ let mkCallCollectorAddManyAndClose tcVal (g: TcGlobals) infoReader m collExpr ar
 let mkCallCollectorClose tcVal (g: TcGlobals) infoReader m collExpr =
     mkCallCollectorMethod tcVal g infoReader m "Close" collExpr []
 
-let LowerComputedListOrArraySeqExpr tcVal g amap m collectorTy overallSeqExpr =
+/// Converts a sequence expression to code that passes each element to mkAdd and each sub-collection to mkAddMany,
+/// or to mkAddManyAndClose where nothing follows it.
+let ConvertSeqExprToImperativeCode
+    (
+        tcVal: ConstraintSolver.TcValF,
+        g: TcGlobals,
+        amap: ImportMap,
+        m: range,
+        mkAdd: range * Expr -> Expr,
+        mkAddMany: range * Expr -> Expr,
+        mkAddManyAndClose: range * Expr -> Expr,
+        overallSeqExpr: Expr
+    ) =
     let infoReader = InfoReader(g, amap)
-    let collVal, collExpr = mkMutableCompGenLocal m "@collector" collectorTy
-    // The seq<'T> element type that AddMany/AddManyAndClose expect for their argument.
-    let collectorSeqTy = mkSeqTy g (List.head (argsOfAppTy g collectorTy))
-    //let collExpr = mkValAddr m false (mkLocalValRef collVal)
+
     let rec ConvertSeqExprCode isUninteresting isTailcall expr =
         match expr with
         | SeqYield g (e, m) ->
-            let exprR = mkCallCollectorAdd tcVal g infoReader m collExpr e
-            Result.Ok (false, exprR)
+            Result.Ok (false, mkAdd (m, e))
 
         | SeqDelay g (delayedExpr, _elemTy) ->
             ConvertSeqExprCode isUninteresting isTailcall delayedExpr
@@ -207,24 +217,33 @@ let LowerComputedListOrArraySeqExpr tcVal g amap m collectorTy overallSeqExpr =
                 // printfn "FAILED - not worth compiling an unrecognized Seq.toList at %s " (stringOfRange m)
                 Result.Error ()
             else
-                // A struct sub-collection must be boxed to seq<'T> before being passed to AddMany/AddManyAndClose:
-                // BuildMethodCall does not coerce actuals, and struct->interface is not a free upcast (unlike ref subtypes).
-                let srcTy = tyOfExpr g arbitrarySeqExpr
-                let arbitrarySeqExpr =
-                    if typeEquiv g srcTy collectorSeqTy then arbitrarySeqExpr
-                    else mkCoerceExpr (arbitrarySeqExpr, collectorSeqTy, m, srcTy)
                 // If we're the final in a sequential chain then we can AddMany, Close and return
                 if isTailcall then
-                    let exprR = mkCallCollectorAddManyAndClose tcVal (g: TcGlobals) infoReader m collExpr arbitrarySeqExpr
                     // Return 'true' to indicate the collector was closed and the overall result of the expression is the result
-                    Result.Ok(true, exprR)
+                    Result.Ok(true, mkAddManyAndClose (m, arbitrarySeqExpr))
                 else
-                    let exprR = mkCallCollectorAddMany tcVal (g: TcGlobals) infoReader m collExpr arbitrarySeqExpr
-                    Result.Ok(false, exprR)
+                    Result.Ok(false, mkAddMany (m, arbitrarySeqExpr))
 
+    ConvertSeqExprCode true true overallSeqExpr
 
-    // Perform conversion
-    match ConvertSeqExprCode true true overallSeqExpr with
+let LowerComputedListOrArraySeqExpr tcVal g amap m collectorTy overallSeqExpr =
+    let infoReader = InfoReader(g, amap)
+    let collVal, collExpr = mkMutableCompGenLocal m "@collector" collectorTy
+    // The seq<'T> element type that AddMany/AddManyAndClose expect for their argument.
+    let collectorSeqTy = mkSeqTy g (List.head (argsOfAppTy g collectorTy))
+
+    // A struct sub-collection must be boxed to seq<'T> before being passed to AddMany/AddManyAndClose:
+    // BuildMethodCall does not coerce actuals, and struct->interface is not a free upcast (unlike ref subtypes).
+    let coerceToSeq (m: range, expr: Expr) =
+        let srcTy = tyOfExpr g expr
+        if typeEquiv g srcTy collectorSeqTy then expr
+        else mkCoerceExpr (expr, collectorSeqTy, m, srcTy)
+
+    let mkAdd (m: range, expr: Expr) = mkCallCollectorAdd tcVal g infoReader m collExpr expr
+    let mkAddMany (m: range, expr: Expr) = mkCallCollectorAddMany tcVal g infoReader m collExpr (coerceToSeq (m, expr))
+    let mkAddManyAndClose (m: range, expr: Expr) = mkCallCollectorAddManyAndClose tcVal g infoReader m collExpr (coerceToSeq (m, expr))
+
+    match ConvertSeqExprToImperativeCode (tcVal, g, amap, m, mkAdd, mkAddMany, mkAddManyAndClose, overallSeqExpr) with
     | Result.Ok (closed, overallSeqExprR) ->
         mkInvisibleLet m collVal (mkDefault (m, collectorTy))
             (if closed then
@@ -461,6 +480,100 @@ module Array =
             // Add a debug point at the `for`, before anything gets evaluated.
             Expr.DebugPoint (DebugPointAtLeafExpr.Yes(false, mFor), mapping)
         )
+
+    /// Matches a use of an immutable value whose type is an array of the given element type.
+    /// Its length cannot change, so may be read before earlier parts of the expression are evaluated.
+    [<return: Struct>]
+    let private (|ImmutableArrayVal|_|) (g: TcGlobals) (elemTy: TType) (freeLocals: Zset<Val>) (expr: Expr) =
+        match stripDebugPoints expr with
+        | OptionalCoerce (Expr.Val (vref, _, _) as arrayExpr) when
+            not vref.IsMutable
+            && isArray1DTy g vref.Type
+            && typeEquiv g (destArrayTy g vref.Type) elemTy
+            && (not vref.IsLocalRef || vref.IsCompiledAsTopLevel || freeLocals.Contains vref.Deref)
+            ->
+            ValueSome arrayExpr
+        | _ -> ValueNone
+
+    /// The number of elements a sequence expression yields: a constant, plus the lengths of the given arrays.
+    /// None if this isn't the same for every evaluation, or can't be known before evaluation.
+    let private tryCountElements (g: TcGlobals, elemTy: TType, overallSeqExpr: Expr) =
+        let freeLocals = (freeInExpr CollectLocals overallSeqExpr).FreeLocals
+
+        let rec count (expr: Expr) =
+            match expr with
+            | SeqYield g _ -> ValueSome struct (1, [])
+            | SeqEmpty g _ -> ValueSome struct (0, [])
+            | SeqDelay g (bodyExpr, _)
+            | SeqUsing g (_, _, bodyExpr, _, _, _)
+            | SeqTryFinally g (bodyExpr, _, _, _, _)
+            | Expr.Sequential (_, bodyExpr, NormalSeq, _)
+            | Expr.Let (_, bodyExpr, _, _)
+            | Expr.LetRec (_, bodyExpr, _, _)
+            | Expr.DebugPoint (_, bodyExpr) -> count bodyExpr
+
+            | SeqAppend g (expr1, expr2, _) ->
+                match count expr1 with
+                | ValueSome (n1, arrays1) ->
+                    match count expr2 with
+                    | ValueSome (n2, arrays2) -> ValueSome (n1 + n2, arrays1 @ arrays2)
+                    | ValueNone -> ValueNone
+                | ValueNone -> ValueNone
+
+            | Expr.Match (targets = targets) ->
+                let counts = targets |> Array.map (fun (TTarget (_, targetExpr, _)) -> count targetExpr)
+
+                match counts[0] with
+                | ValueSome (n, []) when counts |> Array.forall (function ValueSome (n2, []) -> n = n2 | _ -> false) ->
+                    counts[0]
+                | _ -> ValueNone
+
+            | ImmutableArrayVal g elemTy freeLocals arrayExpr -> ValueSome (0, [ arrayExpr ])
+            | _ -> ValueNone
+
+        count overallSeqExpr
+
+    /// Makes an expression that allocates an array of the final size and stores each element directly,
+    /// when the number of elements is known before evaluation.
+    let tryMkPresized (tcVal: ConstraintSolver.TcValF, g: TcGlobals, amap: ImportMap, m: range, ilTy: ILType, elemTy: TType, overallSeqExpr: Expr) =
+        match tryCountElements (g, elemTy, overallSeqExpr) with
+        | ValueNone
+        | ValueSome (0, ([] | [ _ ])) -> None
+        | ValueSome (constantCount, arrays) ->
+            let arrayTy = mkArrayType g elemTy
+            let mkAdd (e1: Expr, e2: Expr) = mkAsmExpr ([ AI_add ], [], [ e1; e2 ], [ g.int32_ty ], m)
+            let mkAddLength (e: Expr, array: Expr) = mkAsmExpr ([ AI_add_ovf ], [], [ e; mkLdlen g m array ], [ g.int32_ty ], m)
+            let count = (mkInt g m constantCount, arrays) ||> List.fold (fun e array -> mkAddLength (e, array))
+            let newArray = mkAsmExpr ([ I_newarr (ILArrayShape.SingleDimensional, ilTy) ], [], [ count ], [ arrayTy ], m)
+            let stelem = mkIlInstr g I_stelem (fun ilTy -> I_stelem_any (ILArrayShape.SingleDimensional, ilTy)) ilTy
+
+            let arrayVal, arrayExpr = mkCompGenLocal m "array" arrayTy
+            let indexVal, indexExpr = mkMutableCompGenLocal m "index" g.int32_ty
+            let mkAdvance (m: range, by: Expr) = mkValSet m (mkLocalValRef indexVal) (mkAdd (indexExpr, by))
+
+            let mkStore (m: range, expr: Expr) =
+                mkSequential m
+                    (mkAsmExpr ([ stelem ], [], [ arrayExpr; indexExpr; expr ], [], m))
+                    (mkAdvance (m, mkOne g m))
+
+            let copyTo =
+                mkILNonGenericInstanceMethSpecInTy (g.ilg.typ_Array, "CopyTo", [ g.ilg.typ_Array; g.ilg.typ_Int32 ], ILType.Void)
+                |> mkNormalCallvirt
+
+            let mkCopy (m: range, expr: Expr) =
+                let source = match stripDebugPoints expr with OptionalCoerce source -> source
+
+                mkSequential m
+                    (mkAsmExpr ([ copyTo ], [], [ source; arrayExpr; indexExpr ], [], m))
+                    (mkAdvance (m, mkLdlen g m source))
+
+            match ConvertSeqExprToImperativeCode (tcVal, g, amap, m, mkStore, mkCopy, mkCopy, overallSeqExpr) with
+            | Result.Ok (_, fill) ->
+                mkInvisibleLet m arrayVal newArray
+                    (mkInvisibleLet m indexVal (mkZero g m)
+                        (mkSequential m fill arrayExpr))
+                |> Some
+            | Result.Error () -> None
 
     /// Whether to check for overflow when converting a value to a native int.
     [<NoEquality; NoComparison>]
@@ -761,8 +874,11 @@ let LowerComputedListOrArrayExpr tcVal (g: TcGlobals) amap ilTyForTy overallExpr
 
             // [|(* Anything more complex. *)|]
             | _ ->
-                let collectorTy = g.mk_ArrayCollector_ty overallElemTy
-                LowerComputedListOrArraySeqExpr tcVal g amap m collectorTy overallSeqExpr
+                match Array.tryMkPresized (tcVal, g, amap, m, ilTyForTy overallElemTy, overallElemTy, overallSeqExpr) with
+                | Some _ as presized -> presized
+                | None ->
+                    let collectorTy = g.mk_ArrayCollector_ty overallElemTy
+                    LowerComputedListOrArraySeqExpr tcVal g amap m collectorTy overallSeqExpr
 
         | _ -> None
     else
