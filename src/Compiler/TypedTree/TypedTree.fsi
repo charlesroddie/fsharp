@@ -1475,6 +1475,9 @@ type ModuleOrNamespaceType =
     /// Namespace or module-compiled-as-type?
     member ModuleOrNamespaceKind: ModuleOrNamespaceKind
 
+    /// The contents prepared for 'open'
+    member OpenedContentsCache: obj | null with get, set
+
     /// Get a table of nested module type namespace fragments indexed by demangled name (so 'ListModule' becomes 'List')
     member ModulesAndNamespacesByDemangledName: NameMap<ModuleOrNamespace>
 

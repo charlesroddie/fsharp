@@ -3803,6 +3803,47 @@ let ``Test Project25 whole project errors`` () =
 
     wholeProjectResults.Diagnostics.Length |> shouldEqual 0
 
+[<Fact>]
+let ``A provided namespace can be opened again after its types are used`` () =
+    let dir = createTemporaryDirectory().FullName
+
+    let writeFile (name: string, lines: string list) =
+        let path = Path.Combine(dir, name + ".fs")
+        FileSystem.OpenFileForWriteShim(path).Write(String.concat "\n" lines)
+        path
+
+    let first =
+        writeFile ("First", [
+            "module First"
+            "open ErasedWithConstructor.Provided"
+            "let state = MyType(\"a\").InnerState" ])
+
+    let second =
+        writeFile ("Second", [
+            "module Second"
+            "open ErasedWithConstructor.Provided"
+            "open GeneratedWithConstructor.Provided"
+            "type Generated = GenerativeProvider<2>"
+            "let state = First.state + MyType(\"b\").InnerState" ])
+
+    let third =
+        writeFile ("Third", [
+            "module Third"
+            "open ErasedWithConstructor.Provided"
+            "open GeneratedWithConstructor.Provided"
+            "type Generated = GenerativeProvider<3>"
+            "let state = Second.state + MyType(\"c\").InnerState"
+            "let sum = Second.Generated().Property2 + Generated().Property3" ])
+
+    let args = [| yield! mkProjectCommandLineArgs (Path.Combine(dir, "Test.dll"), []); $"-r:{Project25.tpDLL}"; $"-r:{Project25.csDLL}" |]
+
+    let options =
+        { Project25.checker.GetProjectOptionsFromCommandLineArgs(Path.Combine(dir, "Test.fsproj"), args) with
+            SourceFiles = [| first; second; third |] }
+
+    let results = Project25.checker.ParseAndCheckProject(options) |> Async.RunSynchronouslyImmediate
+    Assert.Empty results.Diagnostics
+
 [<Fact4(DisableParallelization = true)>] // Inhibit shared usage of Project25.checker module state
 let ``Test Project25 symbol uses of type-provided members`` () =
     let wholeProjectResults = Project25.checker.ParseAndCheckProject(Project25.options.Value) |> Async.RunSynchronouslyImmediate

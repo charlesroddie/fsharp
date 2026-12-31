@@ -397,6 +397,7 @@
     <Compile Include="Language\DotLambdaTests.fs" />
     <Compile Include="Language\FixedBindings\FixedBindings.fs" />
     <Compile Include="Language\ExtensionMethodTests.fs" />
+    <Compile Include="Language\OpenDeclarationTests.fs" />
     <Compile Include="Language\WhileBangTests.fs" />
     <Compile Include="Language\StaticClassTests.fs" />
     <Compile Include="Language\PrintfFormatTests.fs" />
