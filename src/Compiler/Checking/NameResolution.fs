@@ -656,7 +656,7 @@ let private GroupCSharpStyleExtensionMembers (members: (TyconRef option * MethIn
             yield None, reversed unindexed
     ]
 
-let private GetCSharpStyleIndexedExtensionMembersForTyconRef (amap: Import.ImportMap) m (tcrefOfStaticClass: TyconRef) =
+let private GetGroupedCSharpStyleExtensionMembers (amap: Import.ImportMap, m: range, tcrefOfStaticClass: TyconRef, importFailed: bool ref) =
     let g = amap.g
 
     let isApplicable =
@@ -667,35 +667,39 @@ let private GetCSharpStyleIndexedExtensionMembersForTyconRef (amap: Import.Impor
     // Checked before touching the CCU or its cache, so a non-extension class costs nothing extra.
     if not isApplicable then [] else
 
-    let shape =
-        // A local class is still gaining members while its own file is checked; only an imported one is
-        // immutable enough to share. The cache lives on the CCU, so it goes when the project does.
-        if tcrefOfStaticClass.IsLocalRef then
-            GroupCSharpStyleExtensionMembers(ComputeCSharpStyleExtensionMembers amap m tcrefOfStaticClass (ref false))
-        else
-            let cache = tcrefOfStaticClass.nlr.Ccu.Deref.CSharpStyleExtensionMembersCache
-            match cache.TryGetValue tcrefOfStaticClass.Stamp with
-            | true, shape -> shape :?> (TyconRef option * MethInfo list) list
-            | _ ->
-                let importFailed = ref false
+    // A local class is still gaining members while its own file is checked; only an imported one is
+    // immutable enough to share. The cache lives on the CCU, so it goes when the project does.
+    if tcrefOfStaticClass.IsLocalRef then
+        GroupCSharpStyleExtensionMembers(ComputeCSharpStyleExtensionMembers amap m tcrefOfStaticClass importFailed)
+    else
+        let cache = tcrefOfStaticClass.nlr.Ccu.Deref.CSharpStyleExtensionMembersCache
+        match cache.TryGetValue tcrefOfStaticClass.Stamp with
+        | true, shape -> shape :?> (TyconRef option * MethInfo list) list
+        | _ ->
+            let importFailedHere = ref false
 
-                let shape =
-                    GroupCSharpStyleExtensionMembers(ComputeCSharpStyleExtensionMembers amap m tcrefOfStaticClass importFailed)
+            let shape =
+                GroupCSharpStyleExtensionMembers(ComputeCSharpStyleExtensionMembers amap m tcrefOfStaticClass importFailedHere)
 
-                if not importFailed.Value then
-                    cache.TryAdd(tcrefOfStaticClass.Stamp, (shape :> obj)) |> ignore
+            if importFailedHere.Value then
+                importFailed.Value <- true
+            else
+                cache.TryAdd(tcrefOfStaticClass.Stamp, (shape :> obj)) |> ignore
 
-                shape
+            shape
 
-    if List.isEmpty shape then [] else
+/// Each 'open' gives the members a new priority.
+let private AddCSharpStyleExtensionMembers (nenv: NameResolutionEnv, tcrefOfStaticClass: TyconRef, shape: (TyconRef option * MethInfo list) list) =
+    if List.isEmpty shape then struct (nenv.eIndexedExtensionMembers, nenv.eUnindexedExtensionMembers) else
 
     let pri = NextExtensionMethodPriority()
 
-    [ for thisTyconRefOpt, minfos in shape do
+    (struct (nenv.eIndexedExtensionMembers, nenv.eUnindexedExtensionMembers), shape)
+    ||> List.fold (fun (struct (indexed, unindexed)) (thisTyconRefOpt, minfos) ->
         let ilExtMem = ILExtMem (tcrefOfStaticClass, minfos, pri)
         match thisTyconRefOpt with
-        | Some tcref -> yield Choice1Of2(tcref, ilExtMem)
-        | None -> yield Choice2Of2 ilExtMem ]
+        | Some tcref -> struct (indexed.Add (tcref, ilExtMem), unindexed)
+        | None -> struct (indexed, ilExtMem :: unindexed))
 
 /// Query the declared properties of a type (including inherited properties)
 let IntrinsicPropInfosOfTypeInScope (infoReader: InfoReader) optFilter ad findFlag m ty =
@@ -959,22 +963,6 @@ let AllMethInfosOfTypeInScope collectionSettings infoReader nenv optFilter ad fi
 [<RequireQualifiedAccess>]
 type BulkAdd = Yes | No
 
-/// bulkAddMode: true when adding the values from the 'open' of a namespace
-/// or module, when we collapse the value table down to a dictionary.
-let AddValRefsToItems (bulkAddMode: BulkAdd) (eUnqualifiedItems: UnqualifiedItems) (vrefs: ValRef[]) =
-    // Object model members are not added to the unqualified name resolution environment
-    let vrefs = vrefs |> Array.filter (fun vref -> not vref.IsMember)
-
-    if vrefs.Length = 0 then eUnqualifiedItems else
-
-    match bulkAddMode with
-    | BulkAdd.Yes ->
-        eUnqualifiedItems.AddMany(vrefs |> Array.map (fun vref -> KeyValuePair(vref.LogicalName, Item.Value vref)))
-    | BulkAdd.No ->
-        assert (vrefs.Length = 1)
-        let vref = vrefs[0]
-        eUnqualifiedItems.Add (vref.LogicalName, Item.Value vref)
-
 /// Add an F# value to the table of available extension members, if necessary, as an FSharp-style extension member
 let AddValRefToExtensionMembers pri (eIndexedExtensionMembers: TyconRefMultiMap<_>) (vref: ValRef) =
     if vref.IsMember && vref.IsExtensionMember then
@@ -1005,14 +993,6 @@ let AddValRefsToActivePatternsNameEnv g ePatItems (vref: ValRef) =
 
     ePatItems
 
-/// Add a set of F# values to the environment.
-let AddValRefsToNameEnvWithPriority g bulkAddMode pri nenv (vrefs: ValRef []) =
-    if vrefs.Length = 0 then nenv else
-    { nenv with
-        eUnqualifiedItems = AddValRefsToItems bulkAddMode nenv.eUnqualifiedItems vrefs
-        eIndexedExtensionMembers = (nenv.eIndexedExtensionMembers, vrefs) ||> Array.fold (AddValRefToExtensionMembers pri)
-        ePatItems = (nenv.ePatItems, vrefs) ||> Array.fold (AddValRefsToActivePatternsNameEnv g) }
-
 /// Add a single F# value to the environment.
 let AddValRefToNameEnv g nenv (vref: ValRef) =
     let pri = NextExtensionMethodPriority()
@@ -1039,27 +1019,15 @@ let AddActivePatternResultTagsToNameEnv (apinfo: ActivePatternInfo) nenv apOvera
 let GeneralizeUnionCaseRef (ucref: UnionCaseRef) =
     UnionCaseInfo (generalTyconRefInst ucref.TyconRef, ucref)
 
-/// Add type definitions to the sub-table of the environment indexed by name and arity
-let AddTyconsByDemangledNameAndArity (bulkAddMode: BulkAdd) (tcrefs: TyconRef[]) (tab: LayeredMap<NameArityPair, TyconRef>) =
-    if tcrefs.Length = 0 then tab else
-    let entries =
-        tcrefs
-        |> Array.map (fun tcref -> Construct.KeyTyconByDecodedName tcref.LogicalName tcref)
-
+let AddEntries (bulkAddMode: BulkAdd) (entries: KeyValuePair<'Key, 'Value>[]) (tab: LayeredMap<'Key, 'Value>) =
     match bulkAddMode with
     | BulkAdd.Yes -> tab.AddMany entries
     | BulkAdd.No -> (tab, entries) ||> Array.fold (fun tab (KeyValue(k, v)) -> tab.Add(k, v))
 
-/// Add type definitions to the sub-table of the environment indexed by access name
-let AddTyconByAccessNames bulkAddMode (tcrefs: TyconRef[]) (tab: LayeredMultiMap<string, _>) =
-    if tcrefs.Length = 0 then tab else
-    let entries =
-        tcrefs
-        |> Array.collect (fun tcref -> Construct.KeyTyconByAccessNames tcref.LogicalName tcref)
-
+let AddMultiEntries (bulkAddMode: BulkAdd) (entries: KeyValuePair<'Key, 'Value>[]) (tab: LayeredMultiMap<'Key, 'Value>) =
     match bulkAddMode with
     | BulkAdd.Yes -> tab.AddMany entries
-    | BulkAdd.No -> (tab, entries) ||> Array.fold (fun tab (KeyValue(k, v)) -> tab.Add (k, v))
+    | BulkAdd.No -> (tab, entries) ||> Array.fold (fun tab (KeyValue(k, v)) -> tab.Add(k, v))
 
 /// Add a record field to the corresponding sub-table of the name resolution environment
 let AddRecdField (rfref: RecdFieldRef) tab = NameMultiMap.add rfref.FieldName rfref tab
@@ -1067,26 +1035,207 @@ let AddRecdField (rfref: RecdFieldRef) tab = NameMultiMap.add rfref.FieldName rf
 /// Index a MethInfo by its logical name into a NameMultiMap sub-table of the environment.
 let AddMethInfoByLogicalName (minfo: MethInfo) tab = NameMultiMap.add minfo.LogicalName minfo tab
 
-/// Add a set of union cases to the corresponding sub-table of the environment
-let AddUnionCases1 (tab: Map<_, _>) (ucrefs: UnionCaseRef list) =
-    (tab, ucrefs) ||> List.fold (fun acc ucref ->
-        let item = Item.UnionCase(GeneralizeUnionCaseRef ucref, false)
-        acc.Add (ucref.CaseName, item))
+/// What a type definition adds to the environment, besides its name.
+[<NoEquality; NoComparison>]
+type PreparedTycon =
+    {
+        Tcref: TyconRef
+        DisplayName: string
+        MayHaveConstruction: bool
+        ExtensionMembers: (TyconRef option * MethInfo list) list
+        FieldLabels: RecdFieldRef[]
+        UnionCases: KeyValuePair<string, Item>[]
+        IsUnqualifiedRecordOrUnion: bool
+        IsAutoOpen: bool
+    }
 
-/// Add a set of union cases to the corresponding sub-table of the environment
-let AddUnionCases2 bulkAddMode (eUnqualifiedItems: UnqualifiedItems) (ucrefs: UnionCaseRef list) =
-    match bulkAddMode with
-    | BulkAdd.Yes ->
-        let items =
-            ucrefs |> Array.ofList |> Array.map (fun ucref ->
-                let item = Item.UnionCase(GeneralizeUnionCaseRef ucref, false)
-                KeyValuePair(ucref.CaseName, item))
-        eUnqualifiedItems.AddMany items
+/// What a set of type definitions adds to the environment.
+[<NoEquality; NoComparison>]
+type PreparedTycons =
+    {
+        Tycons: PreparedTycon[]
+        ByDemangledNameAndArity: KeyValuePair<NameArityPair, TyconRef>[]
+        ByAccessNames: KeyValuePair<string, TyconRef>[]
+    }
 
-    | BulkAdd.No ->
-        (eUnqualifiedItems, ucrefs) ||> List.fold (fun acc ucref ->
-            let item = Item.UnionCase(GeneralizeUnionCaseRef ucref, false)
-            acc.Add (ucref.CaseName, item))
+/// Sets 'importFailed' when an assembly needed by the type is missing.
+let PrepareTycon (ownDefinition: bool, g: TcGlobals, amap: Import.ImportMap, m: range, tcref: TyconRef, importFailed: bool ref) =
+    let isIL = tcref.IsILTycon
+    let isILOrRequiredQualifiedAccess = isIL || (not ownDefinition && EntityHasWellKnownAttribute g WellKnownEntityAttributes.RequireQualifiedAccessAttribute tcref.Deref)
+
+    // This may explore into an unreferenced assembly if the name
+    // is a type abbreviation. If it does, assume the name does not
+    // have a constructor.
+    let mayHaveConstruction =
+        protectAssemblyExploration
+            ValueNone
+            (fun () ->
+                let ty = generalizedTyconRef g tcref
+                ValueSome (isClassTy g ty || isStructTy g ty || isDelegateTy g ty))
+
+    if mayHaveConstruction.IsNone then importFailed.Value <- true
+
+    {
+        Tcref = tcref
+        DisplayName = tcref.DisplayName
+        MayHaveConstruction = ValueOption.defaultValue false mayHaveConstruction
+        ExtensionMembers = GetGroupedCSharpStyleExtensionMembers (amap, m, tcref, importFailed)
+        FieldLabels =
+            if isILOrRequiredQualifiedAccess || not tcref.IsRecordTycon then [||] else
+            tcref.AllFieldsArray
+            |> Array.filter (fun f -> not (f.IsStatic || f.IsCompilerGenerated))
+            |> Array.map tcref.MakeNestedRecdFieldRef
+        UnionCases =
+            if isILOrRequiredQualifiedAccess then [||] else
+            [|
+                for ucase in tcref.UnionCasesAsList do
+                    let ucref = tcref.MakeNestedUnionCaseRef ucase
+                    KeyValuePair(ucref.CaseName, Item.UnionCase(GeneralizeUnionCaseRef ucref, false))
+            |]
+        IsUnqualifiedRecordOrUnion = not isILOrRequiredQualifiedAccess && (tcref.IsRecordTycon || tcref.IsUnionTycon)
+        IsAutoOpen =
+            not isIL &&
+            EntityHasWellKnownAttribute g WellKnownEntityAttributes.AutoOpenAttribute tcref.Deref &&
+            List.isEmpty tcref.Typars
+    }
+
+let PrepareTycons (ownDefinition: bool, g: TcGlobals, amap: Import.ImportMap, m: range, tcrefs: TyconRef[], importFailed: bool ref) =
+    {
+        Tycons = tcrefs |> Array.map (fun tcref -> PrepareTycon (ownDefinition, g, amap, m, tcref, importFailed))
+        ByDemangledNameAndArity = tcrefs |> Array.map (fun tcref -> Construct.KeyTyconByDecodedName tcref.LogicalName tcref)
+        ByAccessNames = tcrefs |> Array.collect (fun tcref -> Construct.KeyTyconByAccessNames tcref.LogicalName tcref)
+    }
+
+/// The accessible contents of a module or namespace.
+[<NoEquality; NoComparison>]
+type OpenedContents =
+    {
+        Exceptions: TyconRef[]
+        Tycons: PreparedTycons
+        Values: KeyValuePair<string, Item>[]
+        ExtensionValues: ValRef[]
+        /// The active patterns and literals
+        PatternValues: ValRef[]
+        NestedModules: ModuleOrNamespaceRef list
+    }
+
+/// Contents by whether each of the restrictions found on them can be accessed.
+[<Sealed>]
+type OpenedContentsCache(modref: ModuleOrNamespaceRef, entities: QueueList<Entity>, restrictions: Accessibility[], nonPublicILTycon: TyconRef voption) =
+
+    [<VolatileField>]
+    let mutable entries: (bool list * OpenedContents) list = []
+
+    /// 'entities2' differs from the original entities once a provided type or namespace has been added.
+    member _.IsFor(modref2: ModuleOrNamespaceRef, entities2: QueueList<Entity>) =
+        obj.ReferenceEquals(entities, entities2) &&
+        match modref, modref2 with
+        | ERefLocal entity, ERefLocal entity2 -> obj.ReferenceEquals(entity, entity2)
+        | ERefNonLocal nlr, ERefNonLocal nlr2 -> nonLocalRefEq nlr nlr2
+        | _ -> false
+
+    member _.GetAccess(amap: Import.ImportMap, m: range, ad: AccessorDomain) =
+        [
+            for restriction in restrictions do
+                IsAccessible ad restriction
+            match nonPublicILTycon with
+            | ValueSome tcref -> IsEntityAccessible amap m ad tcref
+            | ValueNone -> ()
+        ]
+
+    member _.TryFind(access: bool list) =
+        entries |> List.tryFind (fun (access2, _) -> access = access2) |> Option.map snd
+
+    member _.Add(access: bool list, contents: OpenedContents) =
+        entries <- (access, contents) :: entries
+
+/// Returns None for contents from the file being checked, as they may be incomplete.
+let TryCreateOpenedContentsCache (m: range, modref: ModuleOrNamespaceRef, mty: ModuleOrNamespaceType, entities: QueueList<Entity>) =
+    let restrictions = ResizeArray<Accessibility>()
+    let mutable nonPublicILTycon = ValueNone
+
+    let addRestriction (TAccess paths as access: Accessibility) =
+        if not paths.IsEmpty && not (restrictions.Exists(fun (TAccess paths2) -> paths = paths2)) then
+            restrictions.Add access
+
+    let isInFileBeingChecked (range: range) = range.FileIndex = m.FileIndex
+
+    if
+        isInFileBeingChecked modref.Range ||
+        entities |> Seq.exists (fun entity -> isInFileBeingChecked entity.Range) ||
+        mty.AllValsAndMembers |> Seq.exists (fun v -> isInFileBeingChecked v.Range)
+    then
+        None
+    else
+        for entity in entities do
+            if entity.IsILTycon then
+                // The IL types in a namespace have the same compilation path.
+                let (TILObjectReprData(_, _, tdef)) = entity.ILTyconInfo
+                if nonPublicILTycon.IsNone && tdef.Access <> ILTypeDefAccess.Public then
+                    nonPublicILTycon <- ValueSome (modref.NestedTyconRef entity)
+            elif not entity.IsModuleOrNamespace then
+                addRestriction entity.Accessibility
+
+        for v in mty.AllValsAndMembers do
+            addRestriction v.Accessibility
+
+        Some (OpenedContentsCache (modref, entities, restrictions.ToArray(), nonPublicILTycon))
+
+let PrepareOpenedContents (g: TcGlobals, amap: Import.ImportMap, ad: AccessorDomain, m: range, modref: ModuleOrNamespaceRef, mty: ModuleOrNamespaceType, importFailed: bool ref) =
+    let accessible (tycons: Tycon list) =
+        [|
+            for tycon in tycons do
+                let tcref = modref.NestedTyconRef tycon
+                if IsEntityAccessible amap m ad tcref then tcref
+        |]
+
+    let vrefs =
+        [|
+            for v in mty.AllValsAndMembers do
+                if IsAccessible ad v.Accessibility then
+                    match TryMkValRefInModRef modref v with
+                    | Some vref -> vref
+                    | None -> importFailed.Value <- true
+        |]
+
+    {
+        Exceptions = accessible mty.ExceptionDefinitions
+        Tycons = PrepareTycons (false, g, amap, m, accessible mty.TypeAndExceptionDefinitions, importFailed)
+        Values =
+            [|
+                for vref in vrefs do
+                    // Object model members are not added to the unqualified name resolution environment
+                    if not vref.IsMember then KeyValuePair(vref.LogicalName, Item.Value vref)
+            |]
+        ExtensionValues = vrefs |> Array.filter (fun vref -> vref.IsMember && vref.IsExtensionMember)
+        PatternValues = vrefs |> Array.filter (fun vref -> vref.LiteralValue.IsSome || not (List.isEmpty (ActivePatternElemsOfValRef g vref)))
+        NestedModules = mty.ModuleAndNamespaceDefinitions |> List.map modref.NestedTyconRef
+    }
+
+let GetOpenedContents (g: TcGlobals, amap: Import.ImportMap, ad: AccessorDomain, m: range, modref: ModuleOrNamespaceRef) =
+    let mty = modref.ModuleOrNamespaceType
+    let entities = mty.AllEntities
+
+    let cache =
+        match mty.OpenedContentsCache with
+        | :? OpenedContentsCache as cache when cache.IsFor(modref, entities) -> Some cache
+        | _ ->
+            let cache = TryCreateOpenedContentsCache (m, modref, mty, entities)
+            cache |> Option.iter (fun cache -> mty.OpenedContentsCache <- cache)
+            cache
+
+    let importFailed = ref false
+
+    match cache with
+    | None -> PrepareOpenedContents (g, amap, ad, m, modref, mty, importFailed)
+    | Some cache ->
+        let access = cache.GetAccess(amap, m, ad)
+        match cache.TryFind access with
+        | Some contents -> contents
+        | None ->
+            let contents = PrepareOpenedContents (g, amap, ad, m, modref, mty, importFailed)
+            if not importFailed.Value then cache.Add(access, contents)
+            contents
 
 //-------------------------------------------------------------------------
 // TypeNameResolutionInfo
@@ -1477,136 +1626,75 @@ and private AddTyconRefsWithEnclosingTypeInstToNameEnv bulkAddMode ownDefinition
 and private AddStaticPartsOfTypeToNameEnv (amap: Import.ImportMap) m nenv ty =
     match tryAppTy amap.g ty with
     | ValueSome (tcref, tinst) ->
-        AddStaticPartsOfTyconRefToNameEnv BulkAdd.Yes false amap.g amap m nenv (Some tinst) tcref
+        AddStaticPartsOfTyconToNameEnv BulkAdd.Yes nenv tinst (PrepareTycon (false, amap.g, amap, m, tcref, ref false))
     | _ ->
         nenv
 
-and private AddStaticPartsOfTyconRefToNameEnv bulkAddMode ownDefinition g amap m nenv tinstOpt (tcref: TyconRef) =
-    let isIL = tcref.IsILTycon
-    let ucrefs = if isIL then [] else tcref.UnionCasesAsList |> List.map tcref.MakeNestedUnionCaseRef
-    let flds =  if isIL then [| |] else tcref.AllFieldsArray
-
-    // C# style extension members
-    let eIndexedExtensionMembers, eUnindexedExtensionMembers =
-        let ilStyleExtensionMeths = GetCSharpStyleIndexedExtensionMembersForTyconRef amap m tcref
-        ((nenv.eIndexedExtensionMembers, nenv.eUnindexedExtensionMembers), ilStyleExtensionMeths) ||> List.fold (fun (tab1, tab2) extMemInfo ->
-            match extMemInfo with
-            | Choice1Of2 (tcref, extMemInfo) -> tab1.Add (tcref, extMemInfo), tab2
-            | Choice2Of2 extMemInfo -> tab1, extMemInfo :: tab2)
-
-    let isILOrRequiredQualifiedAccess = isIL || (not ownDefinition && EntityHasWellKnownAttribute g WellKnownEntityAttributes.RequireQualifiedAccessAttribute tcref.Deref)
-
-    // Record labels
-    let eFieldLabels =
-        if isILOrRequiredQualifiedAccess || not tcref.IsRecordTycon || flds.Length = 0 then
-            nenv.eFieldLabels
-        else
-            (nenv.eFieldLabels, flds) ||> Array.fold (fun acc f ->
-                   if f.IsStatic || f.IsCompilerGenerated then acc
-                   else AddRecdField (tcref.MakeNestedRecdFieldRef f) acc)
-
-    let eUnqualifiedItems =
-        let tab = nenv.eUnqualifiedItems
-        if isILOrRequiredQualifiedAccess || List.isEmpty ucrefs then
-            tab
-        else
-            // Union cases for unqualified
-            AddUnionCases2 bulkAddMode tab ucrefs
-
-    let ePatItems =
-        if isILOrRequiredQualifiedAccess || List.isEmpty ucrefs then
-            nenv.ePatItems
-        else
-            // Union cases for patterns
-            AddUnionCases1 nenv.ePatItems ucrefs
-
-    let eUnqualifiedRecordOrUnionTypeInsts =
-        if isILOrRequiredQualifiedAccess || not (tcref.IsRecordTycon || tcref.IsUnionTycon) then
-            nenv.eUnqualifiedRecordOrUnionTypeInsts
-        else
-            match tinstOpt with
-            | None
-            | Some [] -> nenv.eUnqualifiedEnclosingTypeInsts
-            | Some tinst ->
-                nenv.eUnqualifiedRecordOrUnionTypeInsts.Add tcref tinst
+and private AddStaticPartsOfTyconToNameEnv bulkAddMode (nenv: NameResolutionEnv) (tinst: TypeInst) (tycon: PreparedTycon) =
+    let struct (eIndexedExtensionMembers, eUnindexedExtensionMembers) =
+        AddCSharpStyleExtensionMembers (nenv, tycon.Tcref, tycon.ExtensionMembers)
 
     { nenv with
-        eFieldLabels = eFieldLabels
-        eUnqualifiedRecordOrUnionTypeInsts = eUnqualifiedRecordOrUnionTypeInsts
-        eUnqualifiedItems = eUnqualifiedItems
-        ePatItems = ePatItems
+        eFieldLabels = (nenv.eFieldLabels, tycon.FieldLabels) ||> Array.fold (fun tab rfref -> AddRecdField rfref tab)
+        eUnqualifiedRecordOrUnionTypeInsts =
+            if not tycon.IsUnqualifiedRecordOrUnion then nenv.eUnqualifiedRecordOrUnionTypeInsts
+            elif tinst.IsEmpty then nenv.eUnqualifiedEnclosingTypeInsts
+            else nenv.eUnqualifiedRecordOrUnionTypeInsts.Add tycon.Tcref tinst
+        eUnqualifiedItems = AddEntries bulkAddMode tycon.UnionCases nenv.eUnqualifiedItems
+        ePatItems = nenv.ePatItems.AddMany tycon.UnionCases
         eIndexedExtensionMembers = eIndexedExtensionMembers
         eUnindexedExtensionMembers = eUnindexedExtensionMembers }
 
-and private CanAutoOpenTyconRef (g: TcGlobals) (tcref: TyconRef) =
-    not tcref.IsILTycon &&
-    EntityHasWellKnownAttribute g WellKnownEntityAttributes.AutoOpenAttribute tcref.Deref &&
-    tcref.Typars |> List.isEmpty
-
 /// Add any implied contents of a type definition to the environment.
-and private AddPartsOfTyconRefToNameEnv bulkAddMode ownDefinition (g: TcGlobals) amap ad m  nenv (tcref: TyconRef) =
+and private AddPreparedTyconToNameEnv bulkAddMode (g: TcGlobals) amap ad m (nenv: NameResolutionEnv) (tycon: PreparedTycon) =
     let nenv =
-        let tab = nenv.eUnqualifiedItems
         // add the type name for potential use as a constructor
         // The rules are
         // - The unqualified lookup table in the environment can contain map names to a set of type names (the set of type names is a new kind of "item").
         // - When the contents of a type definition is added to the environment, an entry is added in this table for all class and struct types.
         // - When opening a module, types are added first to the environment, then values, then auto-opened sub-modules.
         // - When a value is added by an "open" previously available type names will become inaccessible by this table.
-        let tab =
-            // This may explore into an unreferenced assembly if the name
-            // is a type abbreviation. If it does, assume the name does not
-            // have a constructor.
-            let mayHaveConstruction =
-                protectAssemblyExploration
-                    false
-                    (fun () ->
-                        let ty = generalizedTyconRef g tcref
-                        isClassTy g ty ||
-                        isStructTy g ty ||
-                        isDelegateTy g ty)
-
-            if mayHaveConstruction then
-                tab.AddOrModify (tcref.DisplayName, (fun prev ->
-                    match prev with
-                    | Some (Item.UnqualifiedType tcrefs) -> Item.UnqualifiedType (tcref :: tcrefs)
-                    | _ -> Item.UnqualifiedType [tcref]))
-            else
-                tab
-
-        { nenv with eUnqualifiedItems = tab }
-
-    let nenv = AddStaticPartsOfTyconRefToNameEnv bulkAddMode ownDefinition g amap m nenv None tcref
-    let nenv =
-        if CanAutoOpenTyconRef g tcref then
-            let ty = generalizedTyconRef g tcref
-            AddStaticContentOfTypeToNameEnv g amap ad m nenv ty
+        if tycon.MayHaveConstruction then
+            { nenv with
+                eUnqualifiedItems =
+                    nenv.eUnqualifiedItems.AddOrModify (tycon.DisplayName, (fun prev ->
+                        match prev with
+                        | Some (Item.UnqualifiedType tcrefs) -> Item.UnqualifiedType (tycon.Tcref :: tcrefs)
+                        | _ -> Item.UnqualifiedType [tycon.Tcref])) }
         else
             nenv
 
-    nenv
+    let nenv = AddStaticPartsOfTyconToNameEnv bulkAddMode nenv [] tycon
+
+    if tycon.IsAutoOpen then
+        AddStaticContentOfTypeToNameEnv g amap ad m nenv (generalizedTyconRef g tycon.Tcref)
+    else
+        nenv
 
 /// Add a set of type definitions to the name resolution environment
 and AddTyconRefsToNameEnv bulkAddMode ownDefinition g amap ad m root nenv tcrefs =
     if isNil tcrefs then nenv else
-    let env = List.fold (AddPartsOfTyconRefToNameEnv bulkAddMode ownDefinition g amap ad m) nenv tcrefs
+    PrepareTycons (ownDefinition, g, amap, m, Array.ofList tcrefs, ref false)
+    |> AddPreparedTyconsToNameEnv bulkAddMode g amap ad m root nenv
+
+and private AddPreparedTyconsToNameEnv bulkAddMode g amap ad m root (nenv: NameResolutionEnv) (tycons: PreparedTycons) =
+    let env = (nenv, tycons.Tycons) ||> Array.fold (AddPreparedTyconToNameEnv bulkAddMode g amap ad m)
     // Add most of the contents of the tycons en-masse, then flatten the tables if we're opening a module or namespace
-    let tcrefs = Array.ofList tcrefs
     { env with
         eFullyQualifiedTyconsByDemangledNameAndArity =
             if root then
-                AddTyconsByDemangledNameAndArity bulkAddMode tcrefs nenv.eFullyQualifiedTyconsByDemangledNameAndArity
+                AddEntries bulkAddMode tycons.ByDemangledNameAndArity nenv.eFullyQualifiedTyconsByDemangledNameAndArity
             else
                 nenv.eFullyQualifiedTyconsByDemangledNameAndArity
         eFullyQualifiedTyconsByAccessNames =
             if root then
-                AddTyconByAccessNames bulkAddMode tcrefs nenv.eFullyQualifiedTyconsByAccessNames
+                AddMultiEntries bulkAddMode tycons.ByAccessNames nenv.eFullyQualifiedTyconsByAccessNames
             else
                 nenv.eFullyQualifiedTyconsByAccessNames
         eTyconsByDemangledNameAndArity =
-            AddTyconsByDemangledNameAndArity bulkAddMode tcrefs nenv.eTyconsByDemangledNameAndArity
+            AddEntries bulkAddMode tycons.ByDemangledNameAndArity nenv.eTyconsByDemangledNameAndArity
         eTyconsByAccessNames =
-            AddTyconByAccessNames bulkAddMode tcrefs nenv.eTyconsByAccessNames }
+            AddMultiEntries bulkAddMode tycons.ByAccessNames nenv.eTyconsByAccessNames }
 
 /// Add an F# exception definition to the name resolution environment
 let AddExceptionDeclsToNameEnv bulkAddMode nenv (ecref: TyconRef) =
@@ -1632,10 +1720,6 @@ let AddModuleAbbrevToNameEnv (id: Ident) nenv modrefs =
 //-------------------------------------------------------------------------
 // Open a structure or an IL namespace
 //-------------------------------------------------------------------------
-
-let MakeNestedModuleRefs (modref: ModuleOrNamespaceRef) =
-  modref.ModuleOrNamespaceType.ModuleAndNamespaceDefinitions
-     |> List.map modref.NestedTyconRef
 
 /// Add a set of module or namespace to the name resolution environment, including any sub-modules marked 'AutoOpen'
 //
@@ -1674,35 +1758,19 @@ let rec AddModuleOrNamespaceRefsToNameEnv g amap m root ad nenv (modrefs: Module
 /// Add the contents of a module or namespace to the name resolution environment
 and AddModuleOrNamespaceContentsToNameEnv (g: TcGlobals) amap (ad: AccessorDomain) m root nenv (modref: ModuleOrNamespaceRef) =
     let pri = NextExtensionMethodPriority()
-    let mty = modref.ModuleOrNamespaceType
+    let contents = GetOpenedContents (g, amap, ad, m, modref)
+
+    let nenv = { nenv with eDisplayEnv = nenv.eDisplayEnv.AddOpenModuleOrNamespace modref }
+    let nenv = (nenv, contents.Exceptions) ||> Array.fold (AddExceptionDeclsToNameEnv BulkAdd.Yes)
+    let nenv = AddPreparedTyconsToNameEnv BulkAdd.Yes g amap ad m false nenv contents.Tycons
 
     let nenv =
-        let mutable state = { nenv with eDisplayEnv = nenv.eDisplayEnv.AddOpenModuleOrNamespace modref }
+        { nenv with
+            eUnqualifiedItems = AddEntries BulkAdd.Yes contents.Values nenv.eUnqualifiedItems
+            eIndexedExtensionMembers = (nenv.eIndexedExtensionMembers, contents.ExtensionValues) ||> Array.fold (AddValRefToExtensionMembers pri)
+            ePatItems = (nenv.ePatItems, contents.PatternValues) ||> Array.fold (AddValRefsToActivePatternsNameEnv g) }
 
-        for exnc in mty.ExceptionDefinitions do
-           let tcref = modref.NestedTyconRef exnc
-           if IsEntityAccessible amap m ad tcref then
-               state <- AddExceptionDeclsToNameEnv BulkAdd.Yes state tcref
-
-        state
-
-    let tcrefs =
-       mty.TypeAndExceptionDefinitions
-       |> List.choose (fun tycon ->
-           let tcref = modref.NestedTyconRef tycon
-           if IsEntityAccessible amap m ad tcref then Some tcref else None)
-
-    let nenv = (nenv, tcrefs) ||> AddTyconRefsToNameEnv BulkAdd.Yes false g amap ad m false
-
-    let vrefs =
-        mty.AllValsAndMembers.ToList()
-        |> List.choose (fun x -> if IsAccessible ad x.Accessibility then TryMkValRefInModRef modref x else None)
-        |> List.toArray
-
-    let nenv = AddValRefsToNameEnvWithPriority g BulkAdd.Yes pri nenv vrefs
-    let nestedModules = MakeNestedModuleRefs modref
-    let nenv = (nenv, nestedModules) ||> AddModuleOrNamespaceRefsToNameEnv g amap m root ad
-    nenv
+    AddModuleOrNamespaceRefsToNameEnv g amap m root ad nenv contents.NestedModules
 
 /// Add a set of modules or namespaces to the name resolution environment
 //

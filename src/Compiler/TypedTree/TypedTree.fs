@@ -2126,8 +2126,17 @@ type ModuleOrNamespaceType(kind: ModuleOrNamespaceKind, vals: QueueList<Val>, en
 
     let mutable allValsByLogicalNameCache: NameMap<Val> option = None
 
+    // An 'obj' because its type is defined later, in name resolution.
+    [<VolatileField>]
+    let mutable openedContentsCache: obj | null = null
+
     /// Namespace or module-compiled-as-type?
     member _.ModuleOrNamespaceKind = kind
+
+    /// The contents prepared for 'open'
+    member _.OpenedContentsCache
+        with get (): obj | null = openedContentsCache
+        and set (value: obj | null) = openedContentsCache <- value
 
     /// Values, including members in F# types in this module-or-namespace-fragment.
     member _.AllValsAndMembers = vals
