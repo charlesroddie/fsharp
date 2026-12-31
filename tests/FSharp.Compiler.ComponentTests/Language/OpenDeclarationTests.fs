@@ -2,6 +2,7 @@
 
 module Language.OpenDeclarationTests
 
+open System.IO
 open Xunit
 open FSharp.Test
 open FSharp.Test.Compiler
@@ -136,6 +137,41 @@ let ``F# Interactive opens the latest definition of a module`` () =
     session.Eval("open M") |> ignoreValue
     let value = session.Eval("value") |> getValue
     Assert.Equal("two", value.Value.ReflectionValue :?> string)
+
+[<Fact>]
+let ``F# Interactive finds an extension member once the extended type's assembly is loaded`` () =
+    let extended =
+        FSharp "namespace Extended\ntype Widget() = class end"
+        |> asLibrary
+        |> withName "Extended"
+
+    let extending =
+        FSharp """
+module Extending
+type Extended.Widget with
+    member _.Extra = 1
+"""
+        |> asLibrary
+        |> withName "Extending"
+        |> withReferences [ extended ]
+
+    let compileInto (directory: DirectoryInfo, library: CompilationUnit) =
+        let compiled = (library |> compile |> shouldSucceed).OutputPath.Value
+        let copy = Path.Combine(directory.FullName, Path.GetFileName compiled)
+        File.Copy(compiled, copy)
+        copy.Replace('\\', '/')
+
+    // Separate directories, so that loading one assembly does not find the other.
+    let extendedPath = compileInto (TestFramework.createTemporaryDirectory (), extended)
+    let extendingPath = compileInto (TestFramework.createTemporaryDirectory (), extending)
+
+    use session = new FSharpScript()
+    session.Eval($"#r \"{extendingPath}\"") |> ignoreValue
+    session.Eval("open Extending") |> ignoreValue
+    session.Eval($"#r \"{extendedPath}\"") |> ignoreValue
+    session.Eval("open Extending") |> ignoreValue
+    let value = session.Eval("Extended.Widget().Extra") |> getValue
+    Assert.Equal(1, value.Value.ReflectionValue :?> int)
 
 [<Theory>]
 [<InlineData(true)>]

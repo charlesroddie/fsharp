@@ -1195,7 +1195,7 @@ let PrepareOpenedContents (g: TcGlobals, amap: Import.ImportMap, ad: AccessorDom
                 if IsAccessible ad v.Accessibility then
                     match TryMkValRefInModRef modref v with
                     | Some vref -> vref
-                    | None -> ()
+                    | None -> importFailed.Value <- true
         |]
 
     {
